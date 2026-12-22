@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Portable byte count: BSD stat has no -c and GNU stat has no -f.
+file_size() { wc -c < "$1" | tr -d " "; }
 set -euo pipefail
 # build-proot.sh - Build proot native binaries for the Agora Android app.
 # Invoked from build.ps1 / build-googleplay.ps1 / build_fdroid.ps1.
@@ -22,8 +24,10 @@ else
     exit 1
 fi
 
-# Toolchain: NDK r28 on Linux uses llvm/prebuilt/linux-x86_64
-TC_PREFIX="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+# Toolchain: the NDK host directory is darwin-x86_64 on macOS and linux-x86_64 on Linux.
+TC_HOST=$(ls -d "$NDK/toolchains/llvm/prebuilt/"*/ 2>/dev/null | head -1)
+TC_HOST="${TC_HOST%/}"
+TC_PREFIX="$TC_HOST/bin"
 CROSS_PREFIX="aarch64-linux-android26"
 CC="${TC_PREFIX}/${CROSS_PREFIX}-clang"
 STRIP="${TC_PREFIX}/llvm-strip"
@@ -123,7 +127,7 @@ echo "  [1/4] Building libtalloc.so..."
         -I.
 )
 cp "$TALLOC_SRC/talloc.h" "$SYSROOT_INC/"
-echo "  [1/4] Done: $(stat -c%s "$SYSROOT_LIB/libtalloc.so") bytes"
+echo "  [1/4] Done: $(file_size "$SYSROOT_LIB/libtalloc.so") bytes"
 
 # ── Step 2: Build proot (in-tree inside the build dir) ─────────
 # The proot GNUmakefile only builds correctly in-tree: its compile
@@ -153,7 +157,9 @@ printf 'int main(void){return 0;}\n' > "$PROOT_BLD/.check_process_vm.c"
 printf 'int main(void){return 0;}\n' > "$PROOT_BLD/.check_seccomp_filter.c"
 ASHMEM_C="$PROOT_BLD/extension/ashmem_memfd/ashmem_memfd.c"
 if [ -f "$ASHMEM_C" ] && ! grep -q '#include <string.h>' "$ASHMEM_C"; then
-    sed -i '1i #include <string.h>' "$ASHMEM_C"
+    # Portable prepend, avoiding sed in-place dialect flags.
+    { printf '#include <string.h>\n'; cat "$ASHMEM_C"; } > "$ASHMEM_C.tmp"
+    mv "$ASHMEM_C.tmp" "$ASHMEM_C"
 fi
 # ── Patch loader-info.awk for POSIX awk (mawk) compatibility ───
 # F-Droid buildserver uses mawk; gawk-only strtonum and \y are not available.
@@ -192,7 +198,7 @@ ENDAWK
         GIT=/bin/true \
         proot
 )
-echo "  [2/4] Done: $(stat -c%s "$PROOT_BLD/proot") bytes"
+echo "  [2/4] Done: $(file_size "$PROOT_BLD/proot") bytes"
 
 # ── Step 3: Strip and deploy binaries to jniLibs ───────────────
 echo "  [3/4] Stripping and deploying..."
@@ -216,9 +222,9 @@ cp "$LOADER_SRC" "$JNILIBS/libproot_loader.so"
     -o "$JNILIBS/libtalloc.so"
 
 echo "  [3/4] Binaries deployed:"
-echo "    $(stat -c%s "$JNILIBS/libproot_exec.so") bytes  libproot_exec.so"
-echo "    $(stat -c%s "$JNILIBS/libproot_loader.so") bytes  libproot_loader.so"
-echo "    $(stat -c%s "$JNILIBS/libtalloc.so") bytes  libtalloc.so"
+echo "    $(file_size "$JNILIBS/libproot_exec.so") bytes  libproot_exec.so"
+echo "    $(file_size "$JNILIBS/libproot_loader.so") bytes  libproot_loader.so"
+echo "    $(file_size "$JNILIBS/libtalloc.so") bytes  libtalloc.so"
 
 # ── Step 4: Sync to fdroid jniLibs flavor ──────────────────────
 echo "  [4/4] Syncing to fdroid jniLibs..."

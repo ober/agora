@@ -85,8 +85,11 @@ fi
 PMAP="-ffile-prefix-map=$SRC=sherpa-onnx"
 for abi_script in build-android-arm64-v8a.sh build-android-x86-64.sh; do
   if ! grep -q 'ffile-prefix-map' "$SRC/$abi_script"; then
-    sed -i "s|-DCMAKE_BUILD_TYPE=Release|-DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=$PMAP -DCMAKE_CXX_FLAGS=$PMAP -DCMAKE_SHARED_LINKER_FLAGS=-Wl,--build-id=none|" \
-      "$SRC/$abi_script"
+    # In-place edit without a sed dialect flag: write a scratch copy, then move it
+    # back, so BSD and GNU sed behave identically.
+    sed -e "s|-DCMAKE_BUILD_TYPE=Release|-DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=$PMAP -DCMAKE_CXX_FLAGS=$PMAP -DCMAKE_SHARED_LINKER_FLAGS=-Wl,--build-id=none|" \
+      "$SRC/$abi_script" > "$SRC/$abi_script.patched"
+    mv "$SRC/$abi_script.patched" "$SRC/$abi_script"
   fi
 done
 export SHERPA_ONNX_ENABLE_JNI=ON
