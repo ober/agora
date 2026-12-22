@@ -1,6 +1,10 @@
 package com.newoether.agora.tool
 
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -9,30 +13,60 @@ import org.junit.Test
 
 class KagiSearchResponseTest {
     @Test
-    fun requestUsesCurrentV1FieldsAndClampsLimit() {
+    fun requestCallsTheMcpSearchToolAndClampsLimit() {
         val request = Json.parseToJsonElement(
-            kagiSearchRequestBody(query = "compose markdown", numResults = 42)
+            kagiMcpSearchRequestBody(query = "compose markdown", numResults = 42)
         ).jsonObject
 
-        assertEquals("compose markdown", request.getValue("query").jsonPrimitive.content)
-        assertEquals("search", request.getValue("workflow").jsonPrimitive.content)
-        assertEquals(10, request.getValue("limit").jsonPrimitive.content.toInt())
+        assertEquals("2.0", request.getValue("jsonrpc").jsonPrimitive.content)
+        assertEquals("tools/call", request.getValue("method").jsonPrimitive.content)
+        val params = request.getValue("params").jsonObject
+        assertEquals("kagi_search_fetch", params.getValue("name").jsonPrimitive.content)
+        val arguments = params.getValue("arguments").jsonObject
+        assertEquals("compose markdown", arguments.getValue("query").jsonPrimitive.content)
+        assertEquals("search", arguments.getValue("workflow").jsonPrimitive.content)
+        assertEquals(10, arguments.getValue("limit").jsonPrimitive.content.toInt())
     }
 
     @Test
-    fun responseMapsDataSearchAndHonorsRequestedLimit() {
-        val response = """
+    fun kagiSearchNeverTargetsTheBilledRestEndpoint() {
+        assertEquals("https://mcp.kagi.com/mcp", KAGI_MCP_URL)
+    }
+
+    @Test
+    fun responseUnwrapsContentTextAndHonorsRequestedLimit() {
+        val payload = """
             {
-              "meta": {"trace": "trace-id"},
-              "data": {
-                "search": [
-                  {"url": "https://example.com/one", "title": "One", "snippet": "First"},
-                  {"url": "https://example.com/two", "title": "Two", "snippet": "Second"}
-                ],
-                "related_search": [{"props": {"query": "ignored"}}]
-              }
+              "search": [
+                {"url": "https://example.com/one", "title": "One", "snippet": "First"},
+                {"url": "https://example.com/two", "title": "Two", "snippet": "Second"}
+              ],
+              "video": [{"url": "https://example.com/video", "title": "Ignored", "snippet": ""}]
             }
         """.trimIndent()
+        val response = Json.encodeToString(
+            buildJsonObject {
+                put("jsonrpc", "2.0")
+                put("id", 1)
+                put(
+                    "result",
+                    buildJsonObject {
+                        put(
+                            "content",
+                            buildJsonArray {
+                                add(
+                                    buildJsonObject {
+                                        put("type", "text")
+                                        put("text", payload)
+                                    }
+                                )
+                            }
+                        )
+                        put("isError", false)
+                    }
+                )
+            }
+        )
 
         val normalized = Json.parseToJsonElement(
             normalizeKagiSearchResponse(response, query = "example", numResults = 1)
@@ -55,10 +89,53 @@ class KagiSearchResponseTest {
 
     @Test
     fun responseWithoutUsableSearchResultsReturnsNoResults() {
-        val response = """{"meta":{"trace":"trace-id"},"data":{"search":[]}}"""
+        val response = Json.encodeToString(
+            buildJsonObject {
+                put("jsonrpc", "2.0")
+                put("id", 1)
+                put(
+                    "result",
+                    buildJsonObject {
+                        put(
+                            "content",
+                            buildJsonArray {
+                                add(
+                                    buildJsonObject {
+                                        put("type", "text")
+                                        put("text", "{\"search\":[]}")
+                                    }
+                                )
+                            }
+                        )
+                    }
+                )
+            }
+        )
 
         val normalized = Json.parseToJsonElement(
             normalizeKagiSearchResponse(response, query = "missing", numResults = 5)
+        ).jsonObject
+
+        assertEquals("no_results", normalized.getValue("error").jsonPrimitive.content)
+    }
+
+    @Test
+    fun jsonRpcErrorBecomesSearchError() {
+        val response =
+            """{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"invalid token"}}"""
+
+        val normalized = Json.parseToJsonElement(
+            normalizeKagiSearchResponse(response, query = "anything", numResults = 5)
+        ).jsonObject
+
+        assertEquals("search_error", normalized.getValue("error").jsonPrimitive.content)
+        assertEquals("invalid token", normalized.getValue("message").jsonPrimitive.content)
+    }
+
+    @Test
+    fun nonJsonChallengeBodyBecomesNoResults() {
+        val normalized = Json.parseToJsonElement(
+            normalizeKagiSearchResponse("<html>captcha</html>", query = "blocked", numResults = 3)
         ).jsonObject
 
         assertEquals("no_results", normalized.getValue("error").jsonPrimitive.content)

@@ -290,23 +290,84 @@ private fun normalizeExaRestPayload(root: JsonObject, numResults: Int): ExaSearc
     }
 }
 
-internal fun kagiSearchRequestBody(query: String, numResults: Int): String =
+/**
+ * Kagi's billed REST endpoint (`/api/v1/search`) and its public search page share the same bot
+ * filtering, so a mobile client that calls them directly is served challenges instead of results.
+ * The account-authenticated MCP endpoint at [KAGI_MCP_URL] answers the same query with the same
+ * OAuth/API key the user stored under the Kagi provider, so Kagi search always goes through it.
+ */
+internal const val KAGI_MCP_URL = "https://mcp.kagi.com/mcp"
+internal const val KAGI_MCP_SEARCH_TOOL = "kagi_search_fetch"
+
+internal fun kagiMcpSearchRequestBody(query: String, numResults: Int): String =
     Json.encodeToString(
         buildJsonObject {
-            put("query", query)
-            put("workflow", "search")
-            put("limit", numResults.coerceIn(1, 10))
+            put("jsonrpc", "2.0")
+            put("id", 1)
+            put("method", "tools/call")
+            put("params", buildJsonObject {
+                put("name", KAGI_MCP_SEARCH_TOOL)
+                put("arguments", buildJsonObject {
+                    put("query", query)
+                    put("workflow", "search")
+                    put("limit", numResults.coerceIn(1, 10))
+                })
+            })
         }
     )
+
+/**
+ * The body of a JSON-RPC response as an object, or null when it is not one (an HTML challenge
+ * page, for example). JSON-RPC errors and results both live here.
+ */
+internal fun kagiMcpEnvelope(responseBody: String): JsonObject? =
+    runCatching { Json.parseToJsonElement(responseBody.trim()) as? JsonObject }.getOrNull()
+
+/** The `tools/call` payload is a JSON document stored in the first `text` content block. */
+internal fun kagiMcpPayloadText(result: JsonObject): String? =
+    (result["content"] as? JsonArray)
+        ?.mapNotNull { it as? JsonObject }
+        ?.firstOrNull { (it["type"] as? JsonPrimitive)?.content == "text" }
+        ?.let { (it["text"] as? JsonPrimitive)?.content }
+
+/** The search category of an MCP payload, falling back to any other populated category. */
+internal fun payloadOfCategories(payload: JsonObject): JsonArray? {
+    val categories = listOf("search", "news", "video", "podcast", "image")
+        .mapNotNull { payload[it] as? JsonArray }
+    return categories.firstOrNull { it.isNotEmpty() } ?: categories.firstOrNull()
+}
 
 internal fun normalizeKagiSearchResponse(
     responseBody: String,
     query: String,
     numResults: Int,
 ): String {
-    val root = Json.parseToJsonElement(responseBody) as? JsonObject
-    val data = root?.get("data") as? JsonObject
-    val searchResults = data?.get("search") as? JsonArray
+    val envelope = kagiMcpEnvelope(responseBody)
+    val rpcError = envelope?.get("error") as? JsonObject
+    if (rpcError != null) {
+        return buildJsonObject {
+            put("type", "web_search")
+            put("query", query)
+            put("error", "search_error")
+            put("message", (rpcError["message"] as? JsonPrimitive)?.content.orEmpty())
+        }.toString()
+    }
+    val result = envelope?.get("result") as? JsonObject
+    val payload = result?.let(::kagiMcpPayloadText)
+
+    // A tool-level failure arrives as `isError` with the reason in the text block.
+    if (result != null && (result["isError"] as? JsonPrimitive)?.content == "true") {
+        return buildJsonObject {
+            put("type", "web_search")
+            put("query", query)
+            put("error", "search_error")
+            put("message", payload.orEmpty())
+        }.toString()
+    }
+
+    val payloadRoot = payload?.let { runCatching { Json.parseToJsonElement(it) as? JsonObject }.getOrNull() }
+    val searchResults = payloadRoot?.get("search") as? JsonArray
+        ?: payloadRoot?.let { payloadOfCategories(it) }
         ?: return buildJsonObject {
             put("type", "web_search")
             put("query", query)
@@ -574,10 +635,11 @@ class WebSearchToolProvider : ToolProvider {
 
             val body = when (provider) {
                 "kagi" -> HttpClient.post(
-                    "https://kagi.com/api/v1/search",
-                    kagiSearchRequestBody(query, numResults),
+                    KAGI_MCP_URL,
+                    kagiMcpSearchRequestBody(query, numResults),
                     mapOf(
-                        "Accept" to "application/json",
+                        "Accept" to "application/json, text/event-stream",
+                        "Content-Type" to "application/json",
                         "Authorization" to "Bearer $apiKey",
                     ),
                     callTimeoutMillis = Constants.NETWORK_TOOL_TIMEOUT_MS,
